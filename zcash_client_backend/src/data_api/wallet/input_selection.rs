@@ -2,16 +2,14 @@
 #[cfg(feature = "transparent-inputs")]
 use {
     crate::{
-        data_api::{CoinbaseFilter, wallet::SpendPurpose},
+        data_api::{CoinbaseFilter, WalletRead, wallet::SpendPurpose},
         fees::{ChangeValue, StandardFeeRule},
         proposal::{StepOutput, StepOutputIndex, estimated_transparent_input_bytes},
     },
     std::convert::Infallible,
     transparent::bundle::OutPoint,
-    zcash_keys::keys::transparent::TransparentKeyScope,
-    zcash_primitives::transaction::fees::{
-        transparent as transparent_fees, transparent::InputSize,
-    },
+    zcash_keys::keys::transparent::{TransparentKeyScope, pq::pq_receiver},
+    zcash_primitives::transaction::fees::transparent as transparent_fees,
     zcash_protocol::constants::MAX_BLOCK_BYTES,
     zip321::Payment,
 };
@@ -36,7 +34,7 @@ use zcash_primitives::transaction::{
     builder::BundlePadding,
     fees::{
         FeeRule,
-        transparent::{OutputView, PQ_OUTPUT_DUST_THRESHOLD},
+        transparent::{InputSize, OutputView, PQ_OUTPUT_DUST_THRESHOLD},
         zip317::P2PKH_STANDARD_OUTPUT_SIZE,
     },
 };
@@ -852,6 +850,50 @@ impl TransparentSpendPolicy {
             TransparentSource::AnyAccountPqReceiver => pq.then_some(None),
             TransparentSource::AnyAccountReceiver => Some(None),
         }
+    }
+
+    /// Returns the transparent receivers of `account` at which this policy permits outputs to
+    /// be spent, sorted and without duplicates.
+    ///
+    /// A policy that names receivers yields those receivers. A policy that admits any legacy
+    /// address yields the non-ephemeral legacy addresses that the wallet has derived for
+    /// `account`, including change addresses. A policy that admits any post-quantum receiver
+    /// yields the receivers of `account` for which a spending key is registered: an output at
+    /// any other post-quantum receiver cannot be spent.
+    pub(crate) fn account_receivers<DbT>(
+        &self,
+        wallet_db: &DbT,
+        account: <DbT as WalletRead>::AccountId,
+    ) -> Result<Vec<TransparentReceiver>, <DbT as WalletRead>::Error>
+    where
+        DbT: WalletRead,
+    {
+        let mut receivers = vec![];
+        match self.receivers(false) {
+            None => {}
+            Some(Some(named)) => receivers.extend(named),
+            Some(None) => {
+                let derived = wallet_db.get_transparent_receivers(account, true, true)?;
+                let legacy = derived
+                    .into_keys()
+                    .filter(|receiver| matches!(receiver, TransparentReceiver::Legacy(_)));
+                receivers.extend(legacy);
+            }
+        }
+        match self.receivers(true) {
+            None => {}
+            Some(Some(named)) => receivers.extend(named),
+            Some(None) => {
+                let origins = wallet_db.get_pq_spending_key_origins(account)?;
+                let pq = origins
+                    .into_iter()
+                    .map(|(public_key, _)| TransparentReceiver::from(pq_receiver(&public_key)));
+                receivers.extend(pq);
+            }
+        }
+        receivers.sort();
+        receivers.dedup();
+        Ok(receivers)
     }
 }
 
@@ -2797,6 +2839,7 @@ pub(crate) fn propose_send_max<ParamsT, InputSourceT, FeeRuleT>(
     recipient: ZcashAddress,
     memo: Option<MemoBytes>,
     locked_input_policy: &LockedInputPolicy,
+    #[cfg(feature = "transparent-inputs")] transparent: Option<TransparentSweepSource<'_>>,
 ) -> Result<
     Proposal<FeeRuleT, InputSourceT::NoteRef>,
     InputSelectorError<
@@ -2827,10 +2870,6 @@ where
             LockFilter::Policy(locked_input_policy),
         )
         .map_err(InputSelectorError::DataSource)?;
-
-    let input_total = spendable_notes
-        .total_value()
-        .map_err(|e| InputSelectorError::Selection(GreedyInputSelectorError::Balance(e)))?;
 
     let mut payment_pools = BTreeMap::new();
 
@@ -2924,13 +2963,62 @@ where
         ));
     }
 
-    // The version of every transaction of the proposal: a payment to a post-quantum receiver
-    // requires version 7, and otherwise the version suggested for the target height is used.
-    let tx_version = if pays_pq_receiver {
-        TxVersion::V7
-    } else {
-        TxVersion::suggested_for_height(params, BlockHeight::from(target_height))
+    // The transparent outputs to spend, and the version that spending them requires. They are
+    // selected for version 7 when the payment requires it, so that a legacy output is judged at
+    // the size it has in the transaction that spends it.
+    #[cfg(feature = "transparent-inputs")]
+    let ShieldingInputs {
+        inputs: transparent_inputs,
+        required_version: inputs_version,
+    } = match transparent {
+        None => ShieldingInputs {
+            inputs: vec![],
+            required_version: None,
+        },
+        Some(source) => {
+            let outputs_version = OutputsVersion::of_payment(pays_pq_receiver);
+            let has_shielded_inputs = !spendable_notes.is_empty();
+            source.select(
+                wallet_db,
+                params,
+                target_height,
+                confirmations_policy,
+                locked_input_policy,
+                outputs_version,
+                has_shielded_inputs,
+            )?
+        }
     };
+    #[cfg(not(feature = "transparent-inputs"))]
+    let (transparent_inputs, inputs_version) =
+        (Vec::<WalletTransparentOutput<()>>::new(), None::<TxVersion>);
+
+    let shielded_total = spendable_notes
+        .total_value()
+        .map_err(|e| InputSelectorError::Selection(GreedyInputSelectorError::Balance(e)))?;
+    let input_total = transparent_inputs
+        .iter()
+        .map(WalletTransparentOutput::value)
+        .try_fold(shielded_total, |total, value| total + value)
+        .ok_or(InputSelectorError::Selection(
+            GreedyInputSelectorError::Balance(BalanceError::Overflow),
+        ))?;
+
+    // The version that the proposal sets for all of its transactions: version 7 when a
+    // post-quantum output is spent or a post-quantum receiver is paid, and otherwise none, so
+    // that the transactions are built at the version suggested for the target height.
+    let proposed_version = inputs_version.or(pays_pq_receiver.then_some(TxVersion::V7));
+    #[cfg(feature = "transparent-inputs")]
+    let tx_version = proposed_version.unwrap_or_else(|| {
+        TxVersion::suggested_for_height(params, BlockHeight::from(target_height))
+    });
+    #[cfg(feature = "transparent-inputs")]
+    let transparent_input_sizes = transparent_inputs
+        .iter()
+        .map(|input| transparent_fees::InputView::serialized_size(input, tx_version))
+        .collect::<Vec<_>>();
+    #[cfg(not(feature = "transparent-inputs"))]
+    let transparent_input_sizes: [InputSize; 0] = [];
 
     // The transparent output of the first transaction: the payment itself, or for a TEX
     // recipient, the ephemeral output that the second transaction spends.
@@ -2958,7 +3046,7 @@ where
         .fee_required(
             params,
             BlockHeight::from(target_height),
-            [],
+            transparent_input_sizes,
             tr0_transparent_output,
             spendable_notes.sapling().len(),
             sapling_output_count,
@@ -3076,7 +3164,7 @@ where
         anchor_height,
         confirmations_policy,
         shielded_inputs,
-        vec![],
+        transparent_inputs,
         transaction_request,
         payment_pools,
         #[cfg(feature = "orchard")]
@@ -3092,8 +3180,85 @@ where
                 tr1_payment_pools: BTreeMap::from_iter([(0, PoolType::Transparent)]),
             }),
     )
-    .map(|proposal| proposal.with_proposed_version(pays_pq_receiver.then_some(tx_version)))
+    .map(|proposal| proposal.with_proposed_version(proposed_version))
     .map_err(InputSelectorError::Proposal)
+}
+
+/// The transparent outputs that [`propose_send_max`] may spend: the non-coinbase outputs at
+/// `receivers` that `exclusions` does not name for the version of the proposed transaction,
+/// within the share of a block that shielding uses and the room that `max_transaction_size`
+/// leaves for transparent inputs.
+#[cfg(feature = "transparent-inputs")]
+pub(crate) struct TransparentSweepSource<'a> {
+    pub(crate) receivers: &'a [TransparentReceiver],
+    pub(crate) exclusions: &'a ShieldingExclusions,
+    pub(crate) max_transaction_size: MaxTransactionSize,
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl TransparentSweepSource<'_> {
+    /// Selects the outputs of this source to spend in a transaction whose outputs require
+    /// `outputs_version`, as [`select_shielding_inputs`] does. Only outputs with the
+    /// confirmations that `confirmations_policy` requires of a payment are selected, and
+    /// `locked_input_policy` decides whether a locked output may be.
+    ///
+    /// Returns [`ProposalError::EphemeralAddressLinkability`] if the selection spends an output
+    /// at an ephemeral address together with any other input, counting the shielded inputs
+    /// when `has_shielded_inputs` is set.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn select<DbT, ParamsT, ChangeErrT, NoteRefT>(
+        &self,
+        wallet_db: &DbT,
+        params: &ParamsT,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        locked_input_policy: &LockedInputPolicy,
+        outputs_version: OutputsVersion,
+        has_shielded_inputs: bool,
+    ) -> Result<
+        ShieldingInputs,
+        InputSelectorError<
+            <DbT as InputSource>::Error,
+            GreedyInputSelectorError,
+            ChangeErrT,
+            NoteRefT,
+        >,
+    >
+    where
+        DbT: InputSource,
+        ParamsT: consensus::Parameters,
+    {
+        // A payment needs the confirmations that shielding alone may skip.
+        let spend_confirmations = ConfirmationsPolicy {
+            allow_zero_conf_shielding: false,
+            ..confirmations_policy
+        };
+        let candidates = read_shielding_candidates(
+            wallet_db,
+            self.receivers,
+            target_height,
+            spend_confirmations,
+            CoinbaseFilter::NonCoinbaseOnly,
+            locked_input_policy,
+        )?;
+        let input_bytes = transparent_input_bytes(
+            DEFAULT_SHIELDING_BLOCK_SPACE_PERCENT,
+            self.max_transaction_size,
+        );
+        let selection = select_shielding_inputs(
+            &candidates,
+            self.exclusions,
+            params,
+            target_height,
+            input_bytes,
+            None,
+            outputs_version,
+        )?;
+        check_ephemeral_input_linkability(&selection.inputs, has_shielded_inputs)
+            .map_err(InputSelectorError::Proposal)?;
+        Ok(selection)
+    }
 }
 
 #[cfg(feature = "transparent-inputs")]
@@ -3384,6 +3549,19 @@ pub(crate) enum OutputsVersion {
     Any,
     /// The outputs require a version 7 transaction, as a payment to a post-quantum receiver does.
     V7,
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl OutputsVersion {
+    /// Returns the version that the outputs of a payment require: version 7 if
+    /// `pays_pq_receiver`, since only that version has post-quantum outputs.
+    pub(crate) fn of_payment(pays_pq_receiver: bool) -> Self {
+        if pays_pq_receiver {
+            Self::V7
+        } else {
+            Self::Any
+        }
+    }
 }
 
 /// The transparent outputs that a shielding transaction spends.
@@ -6569,6 +6747,8 @@ mod greedy_selection_tests {
                     orchard_pq_address(),
                     Some(MemoBytes::empty()),
                     &LockedInputPolicy::Exclude,
+                    #[cfg(feature = "transparent-inputs")]
+                    None,
                 ),
                 Err(InputSelectorError::Proposal(ProposalError::Zip321(
                     zip321::Zip321Error::TransparentMemo(0)
