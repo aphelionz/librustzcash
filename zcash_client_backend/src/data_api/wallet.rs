@@ -100,7 +100,7 @@ use {
     super::{CoinbaseFilter, TransactionExpiry},
     crate::{
         fees::{
-            ChangeValue,
+            ChangeError, ChangeValue,
             common::standalone_transparent_input_fee,
             zip317::{self, Zip317FeeRule},
         },
@@ -116,6 +116,7 @@ use {
         cell::RefCell,
         collections::{BTreeSet, HashMap, hash_map::Entry},
         error::Error as StdError,
+        fmt::Debug,
     },
     transparent::{
         builder::{NoPqKeys, PqSigner, PqSigningOutcome, PqSigningRequest},
@@ -1529,18 +1530,9 @@ where
     // costs more to spend than it is worth. `MaxSpendMode::Everything` does not count those as
     // left behind.
     let marginal_fee = Zip317FeeRule::marginal_fee(fee_rule, params, target_height);
-    let suggested_version =
-        TxVersion::suggested_for_height(params, BlockHeight::from(target_height));
-    let economic_at = |tx_version, utxo: &WalletTransparentOutput<_>| {
-        transparent_output_is_economic(params, fee_rule, target_height, tx_version, utxo)
-            .map_err(Error::Change)
-    };
-    // An output at a post-quantum receiver can be spent only in a version 7 transaction; any other
-    // output is judged in a transaction of the suggested version.
-    let is_economic = |utxo: &WalletTransparentOutput<_>| match utxo.recipient() {
-        TransparentReceiver::PqP2sh(_) => economic_at(TxVersion::V7, utxo),
-        TransparentReceiver::Legacy(_) => economic_at(suggested_version, utxo),
-    };
+    let economics = TransparentEconomics::new(params, fee_rule, target_height);
+    let is_economic =
+        |utxo: &WalletTransparentOutput<_>| economics.of_receiver(utxo).map_err(Error::Change);
 
     // Under `MaxSpendMode::Everything`, any economic value at `from_receivers` that the
     // selector cannot draw upon (locked, unconfirmed, or beyond the input cap) is left behind.
@@ -1549,19 +1541,9 @@ where
     if let MaxSpendMode::Everything = mode {
         // The selector spends no output that costs more to spend than it is worth in the
         // transaction it proposes, so no such output takes the block space of another.
-        let mut uneconomic = ShieldingExclusions::default();
-        for utxo in &candidate_utxos {
-            if !economic_at(TxVersion::V7, utxo)? {
-                uneconomic.at_v7.insert(utxo.outpoint().clone());
-            }
-            if matches!(utxo.recipient(), TransparentReceiver::Legacy(_))
-                && !economic_at(suggested_version, utxo)?
-            {
-                uneconomic
-                    .at_suggested_version
-                    .insert(utxo.outpoint().clone());
-            }
-        }
+        let uneconomic = economics
+            .exclusions(&candidate_utxos)
+            .map_err(Error::Change)?;
         let selectable = input_selector
             .shielding_inputs(
                 params,
@@ -1686,18 +1668,18 @@ where
 ///
 /// [`ChangeError::StrategyError`]: crate::fees::ChangeError::StrategyError
 #[cfg(feature = "transparent-inputs")]
-pub(crate) fn transparent_output_is_economic<P, F, AccountId>(
+pub(crate) fn transparent_output_is_economic<P, F, AccountId, NoteRefT>(
     params: &P,
     fee_rule: &F,
     target_height: TargetHeight,
     tx_version: TxVersion,
     utxo: &WalletTransparentOutput<AccountId>,
-) -> Result<bool, crate::fees::ChangeError<F::Error, Infallible>>
+) -> Result<bool, ChangeError<F::Error, NoteRefT>>
 where
     P: consensus::Parameters,
     F: Zip317FeeRule,
     F::Error: From<BalanceError>,
-    AccountId: std::fmt::Debug,
+    AccountId: Debug,
 {
     let height = BlockHeight::from(target_height);
     let marginal_fee = Zip317FeeRule::marginal_fee(fee_rule, params, target_height);
@@ -1712,6 +1694,94 @@ where
         utxo,
     )?;
     Ok(input_fee.is_none_or(|fee| utxo.value() > fee))
+}
+
+/// Judges whether transparent outputs are worth more than the fee of spending them, in a
+/// transaction expected to be mined at `target_height`. See [`transparent_output_is_economic`].
+#[cfg(feature = "transparent-inputs")]
+struct TransparentEconomics<'a, P, F> {
+    params: &'a P,
+    fee_rule: &'a F,
+    target_height: TargetHeight,
+    suggested_version: TxVersion,
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl<'a, P, F> TransparentEconomics<'a, P, F>
+where
+    P: consensus::Parameters,
+    F: Zip317FeeRule,
+    F::Error: From<BalanceError>,
+{
+    fn new(params: &'a P, fee_rule: &'a F, target_height: TargetHeight) -> Self {
+        let suggested_version =
+            TxVersion::suggested_for_height(params, BlockHeight::from(target_height));
+        Self {
+            params,
+            fee_rule,
+            target_height,
+            suggested_version,
+        }
+    }
+
+    /// Returns whether `utxo` is worth spending in a transaction of version `tx_version`.
+    fn at<AccountId, NoteRefT>(
+        &self,
+        tx_version: TxVersion,
+        utxo: &WalletTransparentOutput<AccountId>,
+    ) -> Result<bool, ChangeError<F::Error, NoteRefT>>
+    where
+        AccountId: Debug,
+    {
+        transparent_output_is_economic(
+            self.params,
+            self.fee_rule,
+            self.target_height,
+            tx_version,
+            utxo,
+        )
+    }
+
+    /// Returns whether `utxo` is worth spending in the transaction version its receiver allows:
+    /// version 7 for an output at a post-quantum receiver, which only that version can spend,
+    /// and the suggested version for any other output.
+    fn of_receiver<AccountId, NoteRefT>(
+        &self,
+        utxo: &WalletTransparentOutput<AccountId>,
+    ) -> Result<bool, ChangeError<F::Error, NoteRefT>>
+    where
+        AccountId: Debug,
+    {
+        match utxo.recipient() {
+            TransparentReceiver::PqP2sh(_) => self.at(TxVersion::V7, utxo),
+            TransparentReceiver::Legacy(_) => self.at(self.suggested_version, utxo),
+        }
+    }
+
+    /// Returns the outputs of `candidates` not worth spending, for each transaction version
+    /// that could spend them.
+    fn exclusions<AccountId, NoteRefT>(
+        &self,
+        candidates: &[WalletTransparentOutput<AccountId>],
+    ) -> Result<ShieldingExclusions, ChangeError<F::Error, NoteRefT>>
+    where
+        AccountId: Debug,
+    {
+        let mut exclusions = ShieldingExclusions::default();
+        for utxo in candidates {
+            if !self.at(TxVersion::V7, utxo)? {
+                exclusions.at_v7.insert(utxo.outpoint().clone());
+            }
+            if matches!(utxo.recipient(), TransparentReceiver::Legacy(_))
+                && !self.at(self.suggested_version, utxo)?
+            {
+                exclusions
+                    .at_suggested_version
+                    .insert(utxo.outpoint().clone());
+            }
+        }
+        Ok(exclusions)
+    }
 }
 
 /// Reads and validates ownership of the transparent outputs against which completeness is judged.

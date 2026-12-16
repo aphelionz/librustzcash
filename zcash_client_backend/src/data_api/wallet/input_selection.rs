@@ -2924,47 +2924,24 @@ where
         ));
     }
 
-    let (tr0_fee, tr1_fee) = match recipient_address {
-        Address::Sapling(_) => fee_rule
-            .fee_required(
-                params,
-                BlockHeight::from(target_height),
-                [],
-                [],
-                spendable_notes.sapling().len(),
-                sapling_output_count,
-                orchard_action_count,
-                ironwood_action_count,
-            )
-            .map(|fee| (fee, None)),
-        Address::Transparent(_) => fee_rule
-            .fee_required(
-                params,
-                BlockHeight::from(target_height),
-                [],
-                [P2PKH_STANDARD_OUTPUT_SIZE],
-                spendable_notes.sapling().len(),
-                sapling_output_count,
-                orchard_action_count,
-                ironwood_action_count,
-            )
-            .map(|fee| (fee, None)),
-        Address::Unified(_) => fee_rule
-            .fee_required(
-                params,
-                BlockHeight::from(target_height),
-                [],
-                pays_transparent_directly.then_some(if pays_pq_receiver {
-                    pq::OUTPUT_BYTES
-                } else {
-                    P2PKH_STANDARD_OUTPUT_SIZE
-                }),
-                spendable_notes.sapling().len(),
-                sapling_output_count,
-                orchard_action_count,
-                ironwood_action_count,
-            )
-            .map(|fee| (fee, None)),
+    // The version of every transaction of the proposal: a payment to a post-quantum receiver
+    // requires version 7, and otherwise the version suggested for the target height is used.
+    let tx_version = if pays_pq_receiver {
+        TxVersion::V7
+    } else {
+        TxVersion::suggested_for_height(params, BlockHeight::from(target_height))
+    };
+
+    // The transparent output of the first transaction: the payment itself, or for a TEX
+    // recipient, the ephemeral output that the second transaction spends.
+    let tr0_transparent_output = match &recipient_address {
+        Address::Sapling(_) => None,
+        Address::Transparent(_) => Some(P2PKH_STANDARD_OUTPUT_SIZE),
+        Address::Unified(_) => pays_transparent_directly.then_some(if pays_pq_receiver {
+            pq::OUTPUT_BYTES
+        } else {
+            P2PKH_STANDARD_OUTPUT_SIZE
+        }),
         // Paying a TEX recipient requires a second, purely transparent transaction that
         // spends an ephemeral output of the first; constructing that ZIP 320 pair is
         // only supported when the `transparent-inputs` feature is enabled.
@@ -2975,51 +2952,58 @@ where
             ));
         }
         #[cfg(feature = "transparent-inputs")]
-        Address::Tex(_) => fee_rule
-            .fee_required(
-                params,
-                BlockHeight::from(target_height),
-                [],
-                [P2PKH_STANDARD_OUTPUT_SIZE],
-                spendable_notes.sapling().len(),
-                sapling_output_count,
-                orchard_action_count,
-                ironwood_action_count,
-            )
-            .and_then(|tr0_fee| {
-                let tr1_fee = fee_rule.fee_required(
+        Address::Tex(_) => Some(P2PKH_STANDARD_OUTPUT_SIZE),
+    };
+    let tr0_fee = fee_rule
+        .fee_required(
+            params,
+            BlockHeight::from(target_height),
+            [],
+            tr0_transparent_output,
+            spendable_notes.sapling().len(),
+            sapling_output_count,
+            orchard_action_count,
+            ironwood_action_count,
+        )
+        .map_err(|fee_error| InputSelectorError::Change(ChangeError::StrategyError(fee_error)))?;
+    // The second transaction of a TEX payment spends the ephemeral output, in a transaction of
+    // the version that the proposal sets for all of its transactions.
+    #[cfg(feature = "transparent-inputs")]
+    let tr1_fee = match &recipient_address {
+        Address::Tex(_) => Some(
+            fee_rule
+                .fee_required(
                     params,
                     BlockHeight::from(target_height),
-                    // A TEX payment does not set a proposed version, so the second
-                    // transaction uses the version suggested at the target height.
                     [InputSize::Legacy(
-                        transparent_fees::standard_p2pkh_input_size(
-                            TxVersion::suggested_for_height(
-                                params,
-                                BlockHeight::from(target_height),
-                            ),
-                        ),
+                        transparent_fees::standard_p2pkh_input_size(tx_version),
                     )],
                     [P2PKH_STANDARD_OUTPUT_SIZE],
                     0,
                     0,
                     0,
                     0,
-                )?;
-
-                Ok((tr0_fee, Some(tr1_fee)))
-            }),
-    }
-    .map_err(|fee_error| InputSelectorError::Change(ChangeError::StrategyError(fee_error)))?;
+                )
+                .map_err(|fee_error| {
+                    InputSelectorError::Change(ChangeError::StrategyError(fee_error))
+                })?,
+        ),
+        Address::Sapling(_) | Address::Transparent(_) | Address::Unified(_) => None,
+    };
+    #[cfg(not(feature = "transparent-inputs"))]
+    let tr1_fee: Option<Zatoshis> = None;
 
     // the total fee required for the all the involved transactions. For the case
     // of TEX it means the fee requied to send the max value to the ephemeral
     // address + the fee to send the value in that ephemeral change address to
     // the TEX address. The sum can only exceed the maximum monetary amount for a
     // fee rule that produces fees outside that amount's intended bounds.
-    let total_fee_required = (tr0_fee + tr1_fee.unwrap_or(Zatoshis::ZERO)).ok_or(
-        InputSelectorError::Selection(GreedyInputSelectorError::Balance(BalanceError::Overflow)),
-    )?;
+    let total_fee_required = tr1_fee
+        .iter()
+        .try_fold(tr0_fee, |sum, fee| sum + *fee)
+        .ok_or(InputSelectorError::Selection(
+            GreedyInputSelectorError::Balance(BalanceError::Overflow),
+        ))?;
 
     // the total amount involved in the "send max" operation. This is the total
     // spendable value present in the wallet minus the fees required to perform
@@ -3108,7 +3092,7 @@ where
                 tr1_payment_pools: BTreeMap::from_iter([(0, PoolType::Transparent)]),
             }),
     )
-    .map(|proposal| proposal.with_proposed_version(pays_pq_receiver.then_some(TxVersion::V7)))
+    .map(|proposal| proposal.with_proposed_version(pays_pq_receiver.then_some(tx_version)))
     .map_err(InputSelectorError::Proposal)
 }
 
@@ -3333,6 +3317,7 @@ impl<DbT: InputSource> GreedyInputSelector<DbT> {
                 target_height,
                 transparent_input_bytes(self.shielding_block_space_percent, max_transaction_size),
                 None,
+                OutputsVersion::Any,
             )?;
             let tx_version = required_version.unwrap_or(suggested_version);
             match compute_shielding_balance::<DbT, ChangeT, ParamsT>(
@@ -3388,6 +3373,17 @@ impl<DbT: InputSource> GreedyInputSelector<DbT> {
             })
         }
     }
+}
+
+/// The transaction version that the outputs of a transaction require, independently of the
+/// transparent outputs it spends.
+#[cfg(feature = "transparent-inputs")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputsVersion {
+    /// The outputs can be carried by a transaction of any version valid at the target height.
+    Any,
+    /// The outputs require a version 7 transaction, as a payment to a post-quantum receiver does.
+    V7,
 }
 
 /// The transparent outputs that a shielding transaction spends.
@@ -3704,6 +3700,7 @@ where
         target_height,
         input_bytes,
         input_limit,
+        OutputsVersion::Any,
     )
 }
 
@@ -3788,22 +3785,24 @@ where
 /// - `input_bytes`: the number of bytes that the transparent inputs of the transaction may
 ///   occupy, from [`transparent_input_bytes`].
 /// - `input_limit`: an optional further bound on the number of inputs.
+/// - `outputs_version`: the version that the outputs of the transaction require.
 ///
 /// Outputs:
 /// - The selected outputs, and the transaction version that spending them requires. The
 ///   function first selects for a version 7 transaction, from the candidates that
-///   `exclusions.at_v7` does not name, if a post-quantum output is among them. The most valuable
-///   outputs are selected first, of either kind, within two limits that the share of the block
-///   sets: an input count, which is the share divided by the standard P2PKH input size at
-///   version 7; and a total serialized size, summed over the selected inputs of both kinds at
-///   their estimated sizes at version 7. A legacy P2SH input counts at the size of its known
-///   redeem script, and an input of unknown size at the largest legacy input size, so a legacy
-///   input can take more of the share than the P2PKH size that the input count assumes. An
-///   output that does not fit is skipped, and a less valuable output that fits is still
-///   selected. If no post-quantum output is selected that way, the function selects the most
-///   valuable legacy outputs that `exclusions.at_suggested_version` does not name, within the
-///   input count of the suggested version, each counted at the standard P2PKH input size, with
-///   no limit on their total serialized size.
+///   `exclusions.at_v7` does not name, if a post-quantum output is among them or `outputs_version`
+///   is [`OutputsVersion::V7`]. The most valuable outputs are selected first, of either kind,
+///   within two limits that the share of the block sets: an input count, which is the share divided
+///   by the standard P2PKH input size at version 7; and a total serialized size, summed over the
+///   selected inputs of both kinds at their estimated sizes at version 7. A legacy P2SH input
+///   counts at the size of its known redeem script, and an input of unknown size at the largest
+///   legacy input size, so a legacy input can take more of the share than the P2PKH size that the
+///   input count assumes. An output that does not fit is skipped, and a less valuable output that
+///   fits is still selected. If no post-quantum output is selected that way and the outputs do not
+///   require version 7, the function selects the most valuable legacy outputs that
+///   `exclusions.at_suggested_version` does not name, within the input count of the suggested
+///   version, each counted at the standard P2PKH input size, with no limit on their total
+///   serialized size.
 /// - [`InputSelectorError::Proposal`] with [`ProposalError::IncompatibleTxVersion`] if a
 ///   post-quantum output is a candidate for version 7, but a version 7 transaction is not valid
 ///   at `target_height`.
@@ -3820,6 +3819,7 @@ fn select_shielding_inputs<AccountId, ParamsT, DbErrT, ChangeErrT, NoteRefT>(
     target_height: TargetHeight,
     input_bytes: usize,
     input_limit: Option<usize>,
+    outputs_version: OutputsVersion,
 ) -> Result<
     ShieldingInputs,
     InputSelectorError<DbErrT, GreedyInputSelectorError, ChangeErrT, NoteRefT>,
@@ -3840,8 +3840,12 @@ where
             .filter(|utxo| !exclusions.at_v7.contains(utxo.outpoint()))
     };
 
+    let outputs_require_v7 = match outputs_version {
+        OutputsVersion::Any => false,
+        OutputsVersion::V7 => true,
+    };
     let mut v7_selection = None;
-    if v7_candidates().any(is_pq_input) {
+    if outputs_require_v7 || v7_candidates().any(is_pq_input) {
         if !pq_receivers_supported(params, target_height) {
             let branch_id = consensus::BranchId::for_height(params, height);
             return Err(InputSelectorError::Proposal(
@@ -3857,7 +3861,7 @@ where
             .filter(|utxo| fits(utxo))
             .take(max_inputs(TxVersion::V7))
             .collect::<Vec<_>>();
-        if selected.iter().any(|utxo| is_pq_input(utxo)) {
+        if outputs_require_v7 || selected.iter().any(|utxo| is_pq_input(utxo)) {
             v7_selection = Some(selected);
         }
     }
@@ -6769,8 +6773,14 @@ mod greedy_selection_tests {
             } else {
                 TxVersion::suggested_for_height(params, BlockHeight::from(target_height))
             };
-            transparent_output_is_economic(params, fee_rule, target_height, tx_version, utxo)
-                .unwrap()
+            transparent_output_is_economic::<_, _, _, Infallible>(
+                params,
+                fee_rule,
+                target_height,
+                tx_version,
+                utxo,
+            )
+            .unwrap()
         }
 
         /// Legacy and post-quantum outputs with distinct outpoints and values on both sides of
