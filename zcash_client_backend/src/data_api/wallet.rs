@@ -1451,15 +1451,11 @@ where
     proposal.check_transaction_size(params, max_transaction_size)?;
     proposal.check_shielded_action_limits(params)?;
 
-    let spent_inputs = proposal
-        .steps()
-        .iter()
-        .flat_map(|step| step.transparent_inputs())
-        .collect::<Vec<_>>();
+    let spent_inputs = proposal.transparent_inputs();
     check_shielding_inputs_owned(
         wallet_db,
         &candidates,
-        spent_inputs.iter().copied(),
+        spent_inputs,
         &spend_from_account,
         target_height,
     )?;
@@ -1472,7 +1468,8 @@ where
             Some(version) => economics.at(version, utxo).map_err(Error::Change),
             None => is_economic_for_receiver(utxo),
         };
-        check_shielding_complete(&candidates, spent_inputs.iter().copied(), is_economic)?;
+        let spent_inputs = proposal.transparent_inputs();
+        check_shielding_complete(&candidates, spent_inputs, is_economic)?;
     }
 
     if let Some(request) = lock_inputs {
@@ -1743,10 +1740,7 @@ where
         )
         .map_err(Error::from)?;
 
-    let spent_inputs = proposal
-        .steps()
-        .iter()
-        .flat_map(|step| step.transparent_inputs());
+    let spent_inputs = proposal.transparent_inputs();
     check_shielding_inputs_owned(
         wallet_db,
         &candidate_utxos,
@@ -1788,10 +1782,7 @@ where
     // Selection read the outputs again, so an output that was selectable above may have been
     // locked by another proposal since, and left out of this one.
     if let MaxSpendMode::Everything = mode {
-        let spent = proposal
-            .steps()
-            .iter()
-            .flat_map(|step| step.transparent_inputs());
+        let spent = proposal.transparent_inputs();
         check_shielding_complete(&candidate_utxos, spent, is_economic)?;
     }
 
