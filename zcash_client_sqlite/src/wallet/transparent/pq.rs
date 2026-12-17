@@ -1471,10 +1471,11 @@ mod tests {
         std::num::NonZeroU32,
         zcash_client_backend::{
             data_api::{
-                MaxSpendMode, OutputLockStore,
+                MaxSpendMode, OutputLockStore, TransactionExpiry,
                 error::Error,
+                testing::{AddressType, pool::ShieldedPoolTester, sapling::SaplingPoolTester},
                 wallet::{
-                    ProposeSendMaxErrT, SpendingKeys, create_proposed_transactions,
+                    LockRequest, ProposeSendMaxErrT, SpendingKeys, create_proposed_transactions,
                     input_selection::{
                         CoinbasePolicy, GreedyInputSelector, LockedInputPolicy, SpendPolicy,
                         TransparentSpendPolicy,
@@ -1490,7 +1491,7 @@ mod tests {
             proto::proposal,
             wallet::{LockOwner, OutputRef, OvkPolicy},
         },
-        zcash_keys::keys::transparent::pq::PqSignError,
+        zcash_keys::keys::transparent::{TransparentKeyScope, pq::PqSignError},
         zcash_primitives::transaction::fees::{
             transparent::{
                 InputSize, InputView,
@@ -1505,7 +1506,6 @@ mod tests {
     #[cfg(all(feature = "pq-transparent-tests", feature = "orchard"))]
     use {
         zcash_client_backend::{data_api::wallet::ProposeShieldingErrT, fees::ChangeError},
-        zcash_keys::keys::transparent::TransparentKeyScope,
         zcash_protocol::constants::MAX_BLOCK_BYTES,
     };
 
@@ -5117,6 +5117,27 @@ mod tests {
             FeeRuleT: Zip317FeeRule + Clone,
             FeeRuleT::Error: From<BalanceError>,
         {
+            let no_lock = None;
+            self.send_max_locking(fee_rule, policy, recipient, mode, no_lock)
+        }
+
+        /// [`Self::send_max`], locking the selected inputs as `lock_inputs` requests.
+        #[allow(clippy::type_complexity)]
+        fn send_max_locking<FeeRuleT>(
+            &mut self,
+            fee_rule: &FeeRuleT,
+            policy: &TransparentSpendPolicy,
+            recipient: &Address,
+            mode: MaxSpendMode,
+            lock_inputs: Option<LockRequest>,
+        ) -> Result<
+            Proposal<FeeRuleT, <TestDb as InputSource>::NoteRef>,
+            ProposeSendMaxErrT<TestDb, Infallible, FeeRuleT>,
+        >
+        where
+            FeeRuleT: Zip317FeeRule + Clone,
+            FeeRuleT::Error: From<BalanceError>,
+        {
             let params = *self.state.network();
             let recipient = recipient.to_zcash_address(&params);
             propose_send_max_transfer_with_transparent::<_, _, _, Infallible>(
@@ -5132,7 +5153,7 @@ mod tests {
                 ConfirmationsPolicy::MIN,
                 &LockedInputPolicy::Exclude,
                 MaxTransactionSize::ZIP_273_DEFAULT,
-                None,
+                lock_inputs,
             )
         }
 
@@ -5188,14 +5209,29 @@ mod tests {
                 .keys()
                 .find_map(|receiver| receiver.legacy().copied())
                 .unwrap();
+            let account = self.account;
+            let unknown_scope = None;
+            self.receive_transparent(account, legacy_address, unknown_scope, outpoint, value);
+        }
+
+        /// Stores a transparent output worth `value` at `address`, received by `account` in
+        /// `key_scope`, at `outpoint`, mined at the chain tip.
+        fn receive_transparent(
+            &mut self,
+            account: AccountUuid,
+            address: TransparentAddress,
+            key_scope: Option<TransparentKeyScope>,
+            outpoint: OutPoint,
+            value: Zatoshis,
+        ) {
             let mined_height = self.state.wallet().chain_height().unwrap();
-            let coin = TxOut::new(value, Script::from(legacy_address.script()));
+            let coin = TxOut::new(value, Script::from(address.script()));
             let output = WalletTransparentOutput::from_parts(
                 outpoint,
                 coin,
                 mined_height,
-                Some(self.account),
-                None,
+                Some(account),
+                key_scope,
                 None,
             )
             .unwrap();
@@ -5203,6 +5239,28 @@ mod tests {
                 .wallet_mut()
                 .put_received_transparent_utxo(&output)
                 .unwrap();
+        }
+
+        /// Locks the ZIP 333 coin of the fixture until the next block.
+        fn lock_coin(&mut self) {
+            let target_height = next_height(&self.state);
+            let txid = TxId::from_bytes(*self.outpoint.hash());
+            let output = OutputRef::new(txid, PoolType::TRANSPARENT, self.outpoint.n());
+            let owner = LockOwner::random(&mut test_rng());
+            let lock_expiry = BlockHeight::from(target_height);
+            self.state
+                .wallet_mut()
+                .lock_outputs(&[output], owner, lock_expiry)
+                .unwrap();
+        }
+
+        /// Stores a Sapling note worth `value` for the account, in a new scanned block.
+        fn receive_sapling_note(&mut self, value: Zatoshis) {
+            let dfvk = SaplingPoolTester::test_account_fvk(&self.state);
+            let (height, _, _) =
+                self.state
+                    .generate_next_block(&dfvk, AddressType::DefaultExternal, value);
+            self.state.scan_cached_blocks(height, 1);
         }
 
         fn expected_fee(&self) -> Zatoshis {
@@ -5780,6 +5838,10 @@ mod tests {
     #[cfg(feature = "pq-transparent-tests")]
     const EXTERNAL_LEGACY_ADDRESS: TransparentAddress = TransparentAddress::PublicKeyHash([3; 20]);
 
+    /// The hash of a TEX address that the wallet does not control.
+    #[cfg(feature = "pq-transparent-tests")]
+    const EXTERNAL_TEX_DATA: [u8; 20] = [4; 20];
+
     /// The actions of an Ironwood bundle with one output: the builder pads an Ironwood bundle to
     /// two actions.
     #[cfg(all(feature = "pq-transparent-tests", feature = "orchard"))]
@@ -5863,8 +5925,12 @@ mod tests {
         let mut fixture = PqSpendFixture::receive();
         let policy = TransparentSpendPolicy::any_account_pq_receiver();
         let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+        let exp_version = TxVersion::V7;
+        let exp_spent = BTreeSet::from([fixture.outpoint.clone()]);
         let exp_fee = fixture.expected_fee();
         let exp_payment = (fixture.value - exp_fee).unwrap();
+        let exp_pq_inputs = vec![fixture.outpoint.clone()];
+        let exp_recipient = Some(EXTERNAL_LEGACY_ADDRESS);
 
         let proposal = fixture
             .send_max(
@@ -5875,33 +5941,25 @@ mod tests {
             )
             .unwrap();
         let (decoded, txids) = fixture.round_trip_and_build(&proposal);
+        let tx = fixture.built_transaction(txids[0]);
+        let bundle = tx.transparent_bundle().unwrap();
+        let pq_inputs = bundle
+            .pq_inputs()
+            .iter()
+            .map(|input| input.prevout().clone())
+            .collect::<Vec<_>>();
 
-        assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
-        assert_eq!(
-            selected_outpoints(&decoded),
-            BTreeSet::from([fixture.outpoint.clone()])
-        );
+        assert_eq!(decoded.proposed_version(), Some(exp_version));
+        assert_eq!(selected_outpoints(&decoded), exp_spent);
         assert_eq!(decoded.payment_total(), Ok(exp_payment));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         assert_eq!(txids.len(), 1);
-        let tx = fixture.built_transaction(txids[0]);
-        assert_eq!(tx.version(), TxVersion::V7);
-        let bundle = tx.transparent_bundle().unwrap();
-        assert_eq!(
-            bundle
-                .pq_inputs()
-                .iter()
-                .map(|input| input.prevout().clone())
-                .collect::<Vec<_>>(),
-            [fixture.outpoint.clone()]
-        );
+        assert_eq!(tx.version(), exp_version);
+        assert_eq!(pq_inputs, exp_pq_inputs);
         assert!(bundle.pq_outputs().is_empty());
         assert_eq!(bundle.vout().len(), 1);
         assert_eq!(bundle.vout()[0].value(), exp_payment);
-        assert_eq!(
-            bundle.vout()[0].recipient_address(),
-            Some(EXTERNAL_LEGACY_ADDRESS)
-        );
+        assert_eq!(bundle.vout()[0].recipient_address(), exp_recipient);
     }
 
     #[cfg(feature = "pq-transparent-tests")]
@@ -5911,6 +5969,8 @@ mod tests {
         let policy = TransparentSpendPolicy::any_account_pq_receiver();
         let exp_receiver = PqSpendFixture::payment_receiver();
         let recipient = Address::from(TransparentReceiver::from(exp_receiver));
+        let exp_version = TxVersion::V7;
+        let exp_spent = BTreeSet::from([fixture.outpoint.clone()]);
         let exp_fee = fixture.expected_fee();
         let exp_payment = (fixture.value - exp_fee).unwrap();
 
@@ -5923,18 +5983,15 @@ mod tests {
             )
             .unwrap();
         let (decoded, txids) = fixture.round_trip_and_build(&proposal);
-
-        assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
-        assert_eq!(
-            selected_outpoints(&decoded),
-            BTreeSet::from([fixture.outpoint.clone()])
-        );
-        assert_eq!(decoded.payment_total(), Ok(exp_payment));
-        assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         let tx = fixture.built_transaction(txids[0]);
         let bundle = tx.transparent_bundle().unwrap();
-        assert!(bundle.vout().is_empty());
         let outputs = bundle.pq_outputs();
+
+        assert_eq!(decoded.proposed_version(), Some(exp_version));
+        assert_eq!(selected_outpoints(&decoded), exp_spent);
+        assert_eq!(decoded.payment_total(), Ok(exp_payment));
+        assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
+        assert!(bundle.vout().is_empty());
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].value(), exp_payment);
         assert_eq!(
@@ -5956,6 +6013,9 @@ mod tests {
             .default_address(UnifiedAddressRequest::AllAvailableKeys);
         let recipient = Address::from(address);
         let height = BlockHeight::from(next_height(&fixture.state));
+        let exp_version = TxVersion::V7;
+        let exp_spent = BTreeSet::from([fixture.outpoint.clone()]);
+        let exp_pool = PoolType::IRONWOOD;
         let exp_actions = NU8_SINGLE_KEY_INPUT_ACTIONS + IRONWOOD_SINGLE_OUTPUT_ACTIONS;
         let exp_fee = (marginal_fee(fixture.state.network(), height) * exp_actions).unwrap();
         let exp_payment = (fixture.value - exp_fee).unwrap();
@@ -5969,20 +6029,17 @@ mod tests {
             )
             .unwrap();
         let (decoded, txids) = fixture.round_trip_and_build(&proposal);
+        let tx = fixture.built_transaction(txids[0]);
 
-        assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
-        assert_eq!(
-            selected_outpoints(&decoded),
-            BTreeSet::from([fixture.outpoint.clone()])
-        );
+        assert_eq!(decoded.proposed_version(), Some(exp_version));
+        assert_eq!(selected_outpoints(&decoded), exp_spent);
         assert_eq!(
             decoded.steps().head.payment_pools().get(&0),
-            Some(&PoolType::IRONWOOD)
+            Some(&exp_pool)
         );
         assert_eq!(decoded.payment_total(), Ok(exp_payment));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
-        let tx = fixture.built_transaction(txids[0]);
-        assert_eq!(tx.version(), TxVersion::V7);
+        assert_eq!(tx.version(), exp_version);
         assert!(tx.ironwood_bundle().is_some());
     }
 
@@ -6001,8 +6058,13 @@ mod tests {
             fixture.receive_legacy(legacy_outpoint.clone(), LARGE_VALUE);
             let policy = TransparentSpendPolicy::any_account_receiver();
             let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+            let exp_version = TxVersion::V7;
             let exp_spent = BTreeSet::from([fixture.outpoint.clone(), legacy_outpoint.clone()]);
             let exp_input_total = (fixture.value + LARGE_VALUE).unwrap();
+            let input_values = [
+                (fixture.outpoint.clone(), fixture.value),
+                (legacy_outpoint, LARGE_VALUE),
+            ];
 
             let proposal = fixture
                 .send_max(
@@ -6013,46 +6075,70 @@ mod tests {
                 )
                 .unwrap();
             let (decoded, txids) = fixture.round_trip_and_build(&proposal);
-
-            prop_assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
-            prop_assert_eq!(selected_outpoints(&decoded), exp_spent);
             let fee = decoded.steps().head.balance().fee_required();
             let payment = decoded.payment_total().unwrap();
-            prop_assert_eq!(payment + fee, Some(exp_input_total));
             let tx = fixture.built_transaction(txids[0]);
             let bundle = tx.transparent_bundle().unwrap();
+            let fee_paid = tx
+                .fee_paid(|outpoint| {
+                    let value = input_values
+                        .iter()
+                        .find_map(|(spent, value)| (spent == outpoint).then_some(*value));
+                    Ok::<_, BalanceError>(value)
+                })
+                .unwrap();
+
+            prop_assert_eq!(decoded.proposed_version(), Some(exp_version));
+            prop_assert_eq!(selected_outpoints(&decoded), exp_spent);
+            prop_assert_eq!(payment + fee, Some(exp_input_total));
             prop_assert_eq!(bundle.pq_inputs().len(), 1);
             prop_assert_eq!(bundle.vin().len(), 1);
             prop_assert_eq!(bundle.vout().len(), 1);
-            prop_assert_eq!(
-                tx.fee_paid(|outpoint| Ok::<_, BalanceError>(
-                    [
-                        (&fixture.outpoint, fixture.value),
-                        (&legacy_outpoint, LARGE_VALUE)
-                    ]
-                    .into_iter()
-                    .find_map(|(spent, value)| (spent == outpoint).then_some(value))
-                ))
-                .unwrap(),
-                Some(fee)
-            );
+            prop_assert_eq!(fee_paid, Some(fee));
         }
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn send_max_spends_a_sapling_note_and_a_zip333_coin_together() {
+        let mut fixture = PqSpendFixture::receive();
+        fixture.receive_sapling_note(LARGE_VALUE);
+        let policy = TransparentSpendPolicy::any_account_pq_receiver();
+        let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+        let exp_version = TxVersion::V7;
+        let exp_spent = BTreeSet::from([fixture.outpoint.clone()]);
+        let exp_note_count = 1;
+        let exp_input_total = (fixture.value + LARGE_VALUE).unwrap();
+
+        let proposal = fixture
+            .send_max(
+                &StandardFeeRule::Zip317,
+                &policy,
+                &recipient,
+                MaxSpendMode::Everything,
+            )
+            .unwrap();
+        let (decoded, txids) = fixture.round_trip_and_build(&proposal);
+        let step = &decoded.steps().head;
+        let note_count = step
+            .shielded_inputs()
+            .map_or(0, |inputs| inputs.notes().len());
+        let fee = step.balance().fee_required();
+        let payment = decoded.payment_total().unwrap();
+        let tx = fixture.built_transaction(txids[0]);
+
+        assert_eq!(decoded.proposed_version(), Some(exp_version));
+        assert_eq!(selected_outpoints(&decoded), exp_spent);
+        assert_eq!(note_count, exp_note_count);
+        assert_eq!(payment + fee, Some(exp_input_total));
+        assert_eq!(tx.version(), exp_version);
     }
 
     #[cfg(feature = "pq-transparent-tests")]
     #[test]
     fn send_max_everything_reports_a_locked_zip333_coin_as_left_behind() {
         let mut fixture = PqSpendFixture::receive();
-        let target_height = next_height(&fixture.state);
-        let txid = TxId::from_bytes(*fixture.outpoint.hash());
-        let output = OutputRef::new(txid, PoolType::TRANSPARENT, fixture.outpoint.n());
-        let owner = LockOwner::random(&mut test_rng());
-        let lock_expiry = BlockHeight::from(target_height);
-        fixture
-            .state
-            .wallet_mut()
-            .lock_outputs(&[output], owner, lock_expiry)
-            .unwrap();
+        fixture.lock_coin();
         let policy = TransparentSpendPolicy::any_account_pq_receiver();
         let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
 
@@ -6078,6 +6164,228 @@ mod tests {
             max_spendable,
             Err(Error::InsufficientFunds { available, .. }) if available == Zatoshis::ZERO
         );
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn send_max_everything_reports_a_locked_zip333_coin_beside_a_note_as_left_behind() {
+        let mut fixture = PqSpendFixture::receive();
+        fixture.receive_sapling_note(LARGE_VALUE);
+        fixture.lock_coin();
+        let policy = TransparentSpendPolicy::any_account_pq_receiver();
+        let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+        let exp_value_left = fixture.value;
+        let exp_spent = BTreeSet::new();
+
+        let everything = fixture.send_max(
+            &StandardFeeRule::Zip317,
+            &policy,
+            &recipient,
+            MaxSpendMode::Everything,
+        );
+        let max_spendable = fixture
+            .send_max(
+                &StandardFeeRule::Zip317,
+                &policy,
+                &recipient,
+                MaxSpendMode::MaxSpendable,
+            )
+            .unwrap();
+        let fee = max_spendable.steps().head.balance().fee_required();
+        let payment = max_spendable.payment_total().unwrap();
+
+        assert_matches!(
+            everything,
+            Err(Error::Proposal(ProposalError::ShieldingIncomplete { value_left }))
+                if value_left == exp_value_left
+        );
+        assert_eq!(selected_outpoints(&max_spendable), exp_spent);
+        assert_eq!(payment + fee, Some(LARGE_VALUE));
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn send_max_locks_the_inputs_it_selects() {
+        /// The number of blocks for which the proposal locks its inputs.
+        const LOCK_BLOCKS: u32 = 10;
+        let mut fixture = PqSpendFixture::receive();
+        fixture.receive_sapling_note(LARGE_VALUE);
+        let policy = TransparentSpendPolicy::any_account_pq_receiver();
+        let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+        let owner = LockOwner::random(&mut test_rng());
+        let lock = Some(LockRequest::new(owner, LOCK_BLOCKS));
+
+        let locking = fixture.send_max_locking(
+            &StandardFeeRule::Zip317,
+            &policy,
+            &recipient,
+            MaxSpendMode::Everything,
+            lock,
+        );
+        let after_locking = fixture.send_max(
+            &StandardFeeRule::Zip317,
+            &policy,
+            &recipient,
+            MaxSpendMode::MaxSpendable,
+        );
+
+        assert!(locking.is_ok());
+        assert_matches!(
+            after_locking,
+            Err(Error::InsufficientFunds { available, .. }) if available == Zatoshis::ZERO
+        );
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    proptest! {
+        // Each case builds a wallet and derives post-quantum keys.
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        /// A policy that names a receiver at which the wallet holds an output of another
+        /// account is rejected, as for shielding.
+        #[test]
+        fn send_max_rejects_a_receiver_of_another_account(
+            other_seed in prop::array::uniform32(any::<u8>()),
+            foreign_outpoint in arb_outpoint(),
+        ) {
+            let mut fixture = PqSpendFixture::receive();
+            let chain_state = fixture.state.latest_cached_block().unwrap().chain_state().clone();
+            let birthday = AccountBirthday::from_parts(chain_state, None);
+            let other_usk = UnifiedSpendingKey::from_seed(
+                fixture.state.network(),
+                &other_seed,
+                zip32::AccountId::ZERO,
+            )
+            .unwrap();
+            let other_ufvk = other_usk.to_unified_full_viewing_key();
+            let unknown_key_source = None;
+            let other_account = fixture
+                .state
+                .wallet_mut()
+                .import_account_ufvk(
+                    "other",
+                    &other_ufvk,
+                    &birthday,
+                    AccountPurpose::ViewOnly,
+                    unknown_key_source,
+                )
+                .unwrap()
+                .id();
+            let foreign_address = *fixture
+                .state
+                .wallet()
+                .get_last_generated_address_matching(
+                    other_account,
+                    UnifiedAddressRequest::AllAvailableKeys,
+                )
+                .unwrap()
+                .unwrap()
+                .transparent()
+                .and_then(TransparentReceiver::legacy)
+                .unwrap();
+            let external_scope = Some(TransparentKeyScope::EXTERNAL);
+            fixture.receive_transparent(
+                other_account,
+                foreign_address,
+                external_scope,
+                foreign_outpoint,
+                LARGE_VALUE,
+            );
+            let policy = TransparentSpendPolicy::from_one_address(foreign_address);
+            let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+            let exp_receiver = TransparentReceiver::from(foreign_address);
+
+            let result = fixture.send_max(
+                &StandardFeeRule::Zip317,
+                &policy,
+                &recipient,
+                MaxSpendMode::Everything,
+            );
+
+            prop_assert!(matches!(
+                result,
+                Err(Error::Proposal(ProposalError::ShieldingSourceNotOwned(receiver)))
+                    if receiver == exp_receiver
+            ));
+        }
+
+        /// An output at an ephemeral address is not spent together with a note.
+        #[test]
+        fn send_max_rejects_an_ephemeral_coin_beside_a_note(
+            ephemeral_outpoint in arb_outpoint(),
+        ) {
+            let mut fixture = PqSpendFixture::receive();
+            fixture.receive_sapling_note(LARGE_VALUE);
+            let account = fixture.account;
+            let reserved = fixture
+                .state
+                .wallet_mut()
+                .reserve_next_n_ephemeral_addresses(account, 1, TransactionExpiry::NEVER)
+                .unwrap();
+            let (ephemeral_address, _) = reserved[0];
+            let ephemeral_scope = Some(TransparentKeyScope::EPHEMERAL);
+            fixture.receive_transparent(
+                account,
+                ephemeral_address,
+                ephemeral_scope,
+                ephemeral_outpoint,
+                LARGE_VALUE,
+            );
+            let policy = TransparentSpendPolicy::from_one_address(ephemeral_address);
+            let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+
+            let result = fixture.send_max(
+                &StandardFeeRule::Zip317,
+                &policy,
+                &recipient,
+                MaxSpendMode::Everything,
+            );
+
+            prop_assert!(matches!(
+                result,
+                Err(Error::Proposal(ProposalError::EphemeralAddressLinkability))
+            ));
+        }
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn send_max_spends_a_zip333_coin_to_a_tex_address() {
+        let mut fixture = PqSpendFixture::receive();
+        let policy = TransparentSpendPolicy::any_account_pq_receiver();
+        let recipient = Address::Tex(EXTERNAL_TEX_DATA);
+        let exp_version = TxVersion::V7;
+        let exp_spent = BTreeSet::from([fixture.outpoint.clone()]);
+        let exp_step_count = 2;
+        let exp_recipient = Some(TransparentAddress::PublicKeyHash(EXTERNAL_TEX_DATA));
+
+        let proposal = fixture
+            .send_max(
+                &StandardFeeRule::Zip317,
+                &policy,
+                &recipient,
+                MaxSpendMode::Everything,
+            )
+            .unwrap();
+        let (decoded, txids) = fixture.round_trip_and_build(&proposal);
+        let fees = decoded
+            .steps()
+            .iter()
+            .map(|step| step.balance().fee_required())
+            .try_fold(Zatoshis::ZERO, |total, fee| total + fee)
+            .unwrap();
+        let payment = decoded.payment_total().unwrap();
+        let second = fixture.built_transaction(txids[1]);
+        let second_outputs = second.transparent_bundle().unwrap().vout();
+
+        assert_eq!(decoded.proposed_version(), Some(exp_version));
+        assert_eq!(decoded.steps().len(), exp_step_count);
+        assert_eq!(txids.len(), exp_step_count);
+        assert_eq!(selected_outpoints(&decoded), exp_spent);
+        assert_eq!(payment + fees, Some(fixture.value));
+        assert_eq!(second_outputs.len(), 1);
+        assert_eq!(second_outputs[0].value(), payment);
+        assert_eq!(second_outputs[0].recipient_address(), exp_recipient);
     }
 
     #[cfg(feature = "pq-transparent-tests")]
@@ -6146,6 +6454,8 @@ mod tests {
             let exp_spent_at_suggested_version =
                 BTreeSet::from([large_outpoint.clone(), sensitive_outpoint]);
             let exp_spent_at_v7 = BTreeSet::from([large_outpoint]);
+            let exp_version_to_legacy = None;
+            let exp_version_to_pq = Some(TxVersion::V7);
 
             let to_legacy = fixture
                 .send_max(&fee_rule, &policy, &legacy_recipient, MaxSpendMode::Everything)
@@ -6154,12 +6464,12 @@ mod tests {
                 .send_max(&fee_rule, &policy, &pq_recipient, MaxSpendMode::Everything)
                 .unwrap();
 
-            prop_assert_eq!(to_legacy.proposed_version(), None);
+            prop_assert_eq!(to_legacy.proposed_version(), exp_version_to_legacy);
             prop_assert_eq!(
                 selected_outpoints(&to_legacy),
                 exp_spent_at_suggested_version
             );
-            prop_assert_eq!(to_pq.proposed_version(), Some(TxVersion::V7));
+            prop_assert_eq!(to_pq.proposed_version(), exp_version_to_pq);
             prop_assert_eq!(
                 selected_outpoints(&to_pq),
                 exp_spent_at_v7

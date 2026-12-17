@@ -111,7 +111,10 @@ use {
         },
     },
     core::convert::Infallible,
-    input_selection::{LockFilter, ShieldingExclusions, ShieldingSelector},
+    input_selection::{
+        CoinbasePolicy, LockFilter, LockedInputPolicy, ShieldingExclusions, ShieldingSelector,
+        TransparentSpendPolicy, TransparentSweepSource,
+    },
     std::{
         cell::RefCell,
         collections::{BTreeSet, HashMap, hash_map::Entry},
@@ -1297,6 +1300,9 @@ where
         return Err(Error::Payment(zip321::PaymentError::TransparentMemo));
     }
 
+    // This function spends shielded notes only.
+    #[cfg(feature = "transparent-inputs")]
+    let no_transparent_source = None;
     let proposal = propose_send_max(
         params,
         wallet_db,
@@ -1311,7 +1317,7 @@ where
         memo,
         locked_input_policy,
         #[cfg(feature = "transparent-inputs")]
-        None,
+        no_transparent_source,
     )?;
     proposal.check_transaction_size(params, max_transaction_size)?;
     proposal.check_shielded_action_limits(params)?;
@@ -1361,13 +1367,13 @@ pub fn propose_send_max_transfer_with_transparent<DbT, ParamsT, FeeRuleT, Commit
     params: &ParamsT,
     spend_from_account: <DbT as InputSource>::AccountId,
     spend_pools: &[ShieldedPool],
-    transparent: &input_selection::TransparentSpendPolicy,
+    transparent: &TransparentSpendPolicy,
     fee_rule: &FeeRuleT,
     recipient: ZcashAddress,
     memo: Option<MemoBytes>,
     mode: MaxSpendMode,
     confirmations_policy: ConfirmationsPolicy,
-    locked_input_policy: &input_selection::LockedInputPolicy,
+    locked_input_policy: &LockedInputPolicy,
     max_transaction_size: MaxTransactionSize,
     lock_inputs: Option<LockRequest>,
 ) -> Result<
@@ -1383,8 +1389,8 @@ where
     <FeeRuleT as FeeRule>::Error: From<BalanceError>,
 {
     match transparent.coinbase() {
-        input_selection::CoinbasePolicy::OnlyCoinbase => return Err(Error::ProposalNotSupported),
-        input_selection::CoinbasePolicy::NonCoinbase => {}
+        CoinbasePolicy::OnlyCoinbase => return Err(Error::ProposalNotSupported),
+        CoinbasePolicy::NonCoinbase => {}
     }
 
     let (target_height, anchor_height) = wallet_db
@@ -1412,7 +1418,7 @@ where
     )?;
     let economics = TransparentEconomics::new(params, fee_rule, target_height);
     let exclusions = economics.exclusions(&candidates).map_err(Error::Change)?;
-    let source = input_selection::TransparentSweepSource {
+    let source = TransparentSweepSource {
         receivers: &receivers,
         exclusions: &exclusions,
         max_transaction_size,

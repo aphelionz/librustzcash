@@ -169,8 +169,8 @@ pub enum ProposalError {
     /// another account.
     #[cfg(feature = "transparent-inputs")]
     ShieldingSourceNotOwned(TransparentReceiver),
-    /// A shielding or post-quantum transfer was required to spend every eligible transparent
-    /// output at its source addresses, but would leave outputs of the wrapped total value unspent.
+    /// A proposal was required to spend every eligible transparent output at its source
+    /// receivers, but would leave outputs of the wrapped total value unspent.
     #[cfg(feature = "transparent-inputs")]
     ShieldingIncomplete {
         /// The total value of the outputs the proposal would leave unspent.
@@ -395,7 +395,7 @@ impl Display for ProposalError {
             #[cfg(feature = "transparent-inputs")]
             ProposalError::ShieldingIncomplete { value_left } => write!(
                 f,
-                "The shielding would leave {} zatoshis of transparent outputs unspent.",
+                "The proposal would leave {} zatoshis of transparent outputs unspent.",
                 u64::from(*value_left)
             ),
             #[cfg(feature = "transparent-inputs")]
