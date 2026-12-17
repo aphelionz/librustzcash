@@ -5839,14 +5839,6 @@ mod tests {
         );
     }
 
-    /// Returns the amount of the only payment of the first step of `proposal`.
-    #[cfg(feature = "pq-transparent-tests")]
-    fn payment_amount<FeeRuleT, NoteRef>(proposal: &Proposal<FeeRuleT, NoteRef>) -> Zatoshis {
-        let payments = proposal.steps().head.transaction_request().payments();
-        assert_eq!(payments.len(), 1);
-        payments.get(&0).unwrap().amount().unwrap()
-    }
-
     #[cfg(feature = "pq-transparent-tests")]
     #[test]
     fn send_max_spends_a_zip333_coin_to_a_legacy_address() {
@@ -5871,7 +5863,7 @@ mod tests {
             selected_outpoints(&decoded),
             BTreeSet::from([fixture.outpoint.clone()])
         );
-        assert_eq!(payment_amount(&decoded), exp_payment);
+        assert_eq!(decoded.payment_total(), Ok(Some(exp_payment)));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         assert_eq!(txids.len(), 1);
         let tx = fixture.built_transaction(txids[0]);
@@ -5919,7 +5911,7 @@ mod tests {
             selected_outpoints(&decoded),
             BTreeSet::from([fixture.outpoint.clone()])
         );
-        assert_eq!(payment_amount(&decoded), exp_payment);
+        assert_eq!(decoded.payment_total(), Ok(Some(exp_payment)));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         let tx = fixture.built_transaction(txids[0]);
         let bundle = tx.transparent_bundle().unwrap();
@@ -5972,7 +5964,7 @@ mod tests {
             decoded.steps().head.payment_pools().get(&0),
             Some(&PoolType::IRONWOOD)
         );
-        assert_eq!(payment_amount(&decoded), exp_payment);
+        assert_eq!(decoded.payment_total(), Ok(Some(exp_payment)));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         let tx = fixture.built_transaction(txids[0]);
         assert_eq!(tx.version(), TxVersion::V7);
@@ -6004,7 +5996,8 @@ mod tests {
         assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
         assert_eq!(selected_outpoints(&decoded), exp_spent);
         let fee = decoded.steps().head.balance().fee_required();
-        assert_eq!(payment_amount(&decoded) + fee, Some(exp_input_total));
+        let payment = decoded.payment_total().unwrap().unwrap();
+        assert_eq!(payment + fee, Some(exp_input_total));
         let tx = fixture.built_transaction(txids[0]);
         let bundle = tx.transparent_bundle().unwrap();
         assert_eq!(bundle.pq_inputs().len(), 1);

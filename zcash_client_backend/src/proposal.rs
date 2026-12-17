@@ -27,7 +27,7 @@ use zcash_protocol::{
     PoolType, ShieldedPool,
     consensus::{self, BlockHeight, BranchId},
     constants::MAX_BLOCK_BYTES,
-    value::Zatoshis,
+    value::{BalanceError, Zatoshis},
     zip218::{self, ShieldedCounts, ShieldedLimitExceeded},
 };
 use zip321::{TransactionRequest, Zip321Error};
@@ -714,6 +714,27 @@ impl<FeeRuleT, NoteRef> Proposal<FeeRuleT, NoteRef> {
     /// be generated as a result of this proposal.
     pub fn steps(&self) -> &NonEmpty<Step<NoteRef>> {
         &self.steps
+    }
+
+    /// Returns the total value that the proposal pays to its recipients: the sum of
+    /// [`TransactionRequest::total`] over the payments of every step. An output that a step
+    /// creates for a later step to spend is change of that step, not a payment, so the value
+    /// that a ZIP 320 proposal forwards to a TEX address is counted once.
+    ///
+    /// Returns `Ok(None)` if a payment does not specify an amount, and `Err` if the sum is
+    /// outside the range `0..=MAX_MONEY` zatoshis.
+    pub fn payment_total(&self) -> Result<Option<Zatoshis>, BalanceError> {
+        self.steps
+            .iter()
+            .try_fold(Some(Zatoshis::ZERO), |total, step| {
+                let step_total = step.transaction_request().total()?;
+                match (total, step_total) {
+                    (Some(total), Some(step_total)) => {
+                        (total + step_total).ok_or(BalanceError::Overflow).map(Some)
+                    }
+                    (None, _) | (_, None) => Ok(None),
+                }
+            })
     }
 
     /// Returns the transparent inputs of every step of the proposal, in step order.
