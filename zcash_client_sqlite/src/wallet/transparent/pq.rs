@@ -5420,9 +5420,6 @@ mod tests {
     fn shielding_from_a_zip333_receiver_spends_its_coin_into_ironwood() {
         let mut fixture = PqSpendFixture::receive();
         let params = *fixture.state.network();
-        /// The actions of an Ironwood bundle with one output: the builder pads an Ironwood
-        /// bundle to two actions.
-        const IRONWOOD_SINGLE_OUTPUT_ACTIONS: u64 = 2;
         let paid_pq_receiver = pq_receiver(&fixture.paid_key);
         let paid_receiver = TransparentReceiver::from(paid_pq_receiver);
         let target_height = next_height(&fixture.state);
@@ -5601,24 +5598,8 @@ mod tests {
         fn shielding_everything_spends_a_legacy_coin_that_is_economic_at_the_suggested_version(
             legacy_outpoints in collection::btree_set(arb_outpoint(), 2),
         ) {
-            /// The marginal fee of the fee rule.
-            const MARGINAL_FEE: Zatoshis = Zatoshis::const_from_u64(2_000);
-            /// Less than the fee for a single-key ZIP 333 input under the fee rule.
-            const PQ_VALUE: Zatoshis = Zatoshis::const_from_u64(15_000);
-            /// More than the fee for a P2PKH input at version 6 (one action), and less than the
-            /// fee for a P2PKH input at version 7 (two actions).
-            const VERSION_SENSITIVE_VALUE: Zatoshis = Zatoshis::const_from_u64(3_000);
-            const LARGE_VALUE: Zatoshis = Zatoshis::const_from_u64(100_000);
-            // A version 6 P2PKH input has the standard size, and costs one action. A version 7
-            // P2PKH input is one byte larger, and costs two.
-            let fee_rule = zip317::FeeRule::non_standard(
-                MARGINAL_FEE,
-                zip317::GRACE_ACTIONS,
-                zip317::P2PKH_STANDARD_INPUT_SIZE,
-                zip317::P2PKH_STANDARD_OUTPUT_SIZE,
-            )
-            .unwrap();
-            let mut fixture = PqSpendFixture::receive_worth(PQ_VALUE);
+            let fee_rule = version_sensitive_fee_rule();
+            let mut fixture = PqSpendFixture::receive_worth(UNECONOMIC_PQ_VALUE);
             let account = fixture.account;
             let legacy_address = fixture
                 .state
@@ -5799,6 +5780,43 @@ mod tests {
     #[cfg(feature = "pq-transparent-tests")]
     const EXTERNAL_LEGACY_ADDRESS: TransparentAddress = TransparentAddress::PublicKeyHash([3; 20]);
 
+    /// The actions of an Ironwood bundle with one output: the builder pads an Ironwood bundle to
+    /// two actions.
+    #[cfg(all(feature = "pq-transparent-tests", feature = "orchard"))]
+    const IRONWOOD_SINGLE_OUTPUT_ACTIONS: u64 = 2;
+
+    /// The marginal fee of [`version_sensitive_fee_rule`].
+    #[cfg(feature = "pq-transparent-tests")]
+    const VERSION_SENSITIVE_MARGINAL_FEE: Zatoshis = Zatoshis::const_from_u64(2_000);
+
+    /// Less than the fee for a single-key ZIP 333 input under [`version_sensitive_fee_rule`].
+    #[cfg(feature = "pq-transparent-tests")]
+    const UNECONOMIC_PQ_VALUE: Zatoshis = Zatoshis::const_from_u64(15_000);
+
+    /// More than the fee for a P2PKH input at version 6 (one action) under
+    /// [`version_sensitive_fee_rule`], and less than the fee for a P2PKH input at version 7 (two
+    /// actions).
+    #[cfg(feature = "pq-transparent-tests")]
+    const VERSION_SENSITIVE_VALUE: Zatoshis = Zatoshis::const_from_u64(3_000);
+
+    /// More than the fee for a P2PKH input at either version, under the standard fee rule and
+    /// under [`version_sensitive_fee_rule`].
+    #[cfg(feature = "pq-transparent-tests")]
+    const LARGE_VALUE: Zatoshis = Zatoshis::const_from_u64(100_000);
+
+    /// A fee rule under which a P2PKH input costs one action at version 6, where it has the
+    /// standard size, and two actions at version 7, where it is one byte larger.
+    #[cfg(feature = "pq-transparent-tests")]
+    fn version_sensitive_fee_rule() -> zip317::FeeRule {
+        zip317::FeeRule::non_standard(
+            VERSION_SENSITIVE_MARGINAL_FEE,
+            zip317::GRACE_ACTIONS,
+            zip317::P2PKH_STANDARD_INPUT_SIZE,
+            zip317::P2PKH_STANDARD_OUTPUT_SIZE,
+        )
+        .unwrap()
+    }
+
     #[cfg(all(feature = "pq-transparent-tests", feature = "orchard"))]
     #[test]
     fn shielding_spends_a_zip333_coin_that_fits_the_share_left_by_legacy_coins() {
@@ -5928,9 +5946,6 @@ mod tests {
     #[cfg(all(feature = "pq-transparent-tests", feature = "orchard"))]
     #[test]
     fn send_max_spends_a_zip333_coin_into_ironwood() {
-        /// The actions of an Ironwood bundle with one output: the builder pads an Ironwood
-        /// bundle to two actions.
-        const IRONWOOD_SINGLE_OUTPUT_ACTIONS: u64 = 2;
         let mut fixture = PqSpendFixture::receive();
         let policy = TransparentSpendPolicy::any_account_pq_receiver();
         let (address, _) = fixture
@@ -5972,49 +5987,56 @@ mod tests {
     }
 
     #[cfg(feature = "pq-transparent-tests")]
-    #[test]
-    fn send_max_spends_a_zip333_coin_and_a_legacy_coin_together() {
-        const LEGACY_VALUE: Zatoshis = Zatoshis::const_from_u64(100_000);
-        let mut fixture = PqSpendFixture::receive();
-        let legacy_outpoint = OutPoint::new([4; 32], 0);
-        fixture.receive_legacy(legacy_outpoint.clone(), LEGACY_VALUE);
-        let policy = TransparentSpendPolicy::any_account_receiver();
-        let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
-        let exp_spent = BTreeSet::from([fixture.outpoint.clone(), legacy_outpoint.clone()]);
-        let exp_input_total = (fixture.value + LEGACY_VALUE).unwrap();
+    proptest! {
+        // Each case builds a wallet and derives post-quantum keys.
+        #![proptest_config(ProptestConfig::with_cases(4))]
 
-        let proposal = fixture
-            .send_max(
-                &StandardFeeRule::Zip317,
-                &policy,
-                &recipient,
-                MaxSpendMode::Everything,
-            )
-            .unwrap();
-        let (decoded, txids) = fixture.round_trip_and_build(&proposal);
+        /// A ZIP 333 coin and a legacy coin are spent together in one version 7 transaction, which
+        /// pays their value net of its fee.
+        #[test]
+        fn send_max_spends_a_zip333_coin_and_a_legacy_coin_together(
+            legacy_outpoint in arb_outpoint(),
+        ) {
+            let mut fixture = PqSpendFixture::receive();
+            fixture.receive_legacy(legacy_outpoint.clone(), LARGE_VALUE);
+            let policy = TransparentSpendPolicy::any_account_receiver();
+            let recipient = Address::Transparent(EXTERNAL_LEGACY_ADDRESS);
+            let exp_spent = BTreeSet::from([fixture.outpoint.clone(), legacy_outpoint.clone()]);
+            let exp_input_total = (fixture.value + LARGE_VALUE).unwrap();
 
-        assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
-        assert_eq!(selected_outpoints(&decoded), exp_spent);
-        let fee = decoded.steps().head.balance().fee_required();
-        let payment = decoded.payment_total().unwrap().unwrap();
-        assert_eq!(payment + fee, Some(exp_input_total));
-        let tx = fixture.built_transaction(txids[0]);
-        let bundle = tx.transparent_bundle().unwrap();
-        assert_eq!(bundle.pq_inputs().len(), 1);
-        assert_eq!(bundle.vin().len(), 1);
-        assert_eq!(bundle.vout().len(), 1);
-        assert_eq!(
-            tx.fee_paid(|outpoint| Ok::<_, BalanceError>(
-                [
-                    (&fixture.outpoint, fixture.value),
-                    (&legacy_outpoint, LEGACY_VALUE)
-                ]
-                .into_iter()
-                .find_map(|(spent, value)| (spent == outpoint).then_some(value))
-            ))
-            .unwrap(),
-            Some(fee)
-        );
+            let proposal = fixture
+                .send_max(
+                    &StandardFeeRule::Zip317,
+                    &policy,
+                    &recipient,
+                    MaxSpendMode::Everything,
+                )
+                .unwrap();
+            let (decoded, txids) = fixture.round_trip_and_build(&proposal);
+
+            prop_assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
+            prop_assert_eq!(selected_outpoints(&decoded), exp_spent);
+            let fee = decoded.steps().head.balance().fee_required();
+            let payment = decoded.payment_total().unwrap().unwrap();
+            prop_assert_eq!(payment + fee, Some(exp_input_total));
+            let tx = fixture.built_transaction(txids[0]);
+            let bundle = tx.transparent_bundle().unwrap();
+            prop_assert_eq!(bundle.pq_inputs().len(), 1);
+            prop_assert_eq!(bundle.vin().len(), 1);
+            prop_assert_eq!(bundle.vout().len(), 1);
+            prop_assert_eq!(
+                tx.fee_paid(|outpoint| Ok::<_, BalanceError>(
+                    [
+                        (&fixture.outpoint, fixture.value),
+                        (&legacy_outpoint, LARGE_VALUE)
+                    ]
+                    .into_iter()
+                    .find_map(|(spent, value)| (spent == outpoint).then_some(value))
+                ))
+                .unwrap(),
+                Some(fee)
+            );
+        }
     }
 
     #[cfg(feature = "pq-transparent-tests")]
@@ -6110,24 +6132,8 @@ mod tests {
         fn send_max_judges_legacy_coins_at_the_version_of_the_transaction(
             legacy_outpoints in collection::btree_set(arb_outpoint(), 2),
         ) {
-            /// The marginal fee of the fee rule.
-            const MARGINAL_FEE: Zatoshis = Zatoshis::const_from_u64(2_000);
-            /// Less than the fee for a single-key ZIP 333 input under the fee rule.
-            const PQ_VALUE: Zatoshis = Zatoshis::const_from_u64(15_000);
-            /// More than the fee for a P2PKH input at version 6 (one action), and less than the
-            /// fee for a P2PKH input at version 7 (two actions).
-            const VERSION_SENSITIVE_VALUE: Zatoshis = Zatoshis::const_from_u64(3_000);
-            const LARGE_VALUE: Zatoshis = Zatoshis::const_from_u64(100_000);
-            // A version 6 P2PKH input has the standard size, and costs one action. A version 7
-            // P2PKH input is one byte larger, and costs two.
-            let fee_rule = zip317::FeeRule::non_standard(
-                MARGINAL_FEE,
-                zip317::GRACE_ACTIONS,
-                zip317::P2PKH_STANDARD_INPUT_SIZE,
-                zip317::P2PKH_STANDARD_OUTPUT_SIZE,
-            )
-            .unwrap();
-            let mut fixture = PqSpendFixture::receive_worth(PQ_VALUE);
+            let fee_rule = version_sensitive_fee_rule();
+            let mut fixture = PqSpendFixture::receive_worth(UNECONOMIC_PQ_VALUE);
             let mut outpoints = legacy_outpoints.into_iter();
             let large_outpoint = outpoints.next().unwrap();
             let sensitive_outpoint = outpoints.next().unwrap();
