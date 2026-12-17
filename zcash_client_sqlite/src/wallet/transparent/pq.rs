@@ -5881,7 +5881,7 @@ mod tests {
             selected_outpoints(&decoded),
             BTreeSet::from([fixture.outpoint.clone()])
         );
-        assert_eq!(decoded.payment_total(), Ok(Some(exp_payment)));
+        assert_eq!(decoded.payment_total(), Ok(exp_payment));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         assert_eq!(txids.len(), 1);
         let tx = fixture.built_transaction(txids[0]);
@@ -5929,7 +5929,7 @@ mod tests {
             selected_outpoints(&decoded),
             BTreeSet::from([fixture.outpoint.clone()])
         );
-        assert_eq!(decoded.payment_total(), Ok(Some(exp_payment)));
+        assert_eq!(decoded.payment_total(), Ok(exp_payment));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         let tx = fixture.built_transaction(txids[0]);
         let bundle = tx.transparent_bundle().unwrap();
@@ -5979,7 +5979,7 @@ mod tests {
             decoded.steps().head.payment_pools().get(&0),
             Some(&PoolType::IRONWOOD)
         );
-        assert_eq!(decoded.payment_total(), Ok(Some(exp_payment)));
+        assert_eq!(decoded.payment_total(), Ok(exp_payment));
         assert_eq!(decoded.steps().head.balance().fee_required(), exp_fee);
         let tx = fixture.built_transaction(txids[0]);
         assert_eq!(tx.version(), TxVersion::V7);
@@ -6017,7 +6017,7 @@ mod tests {
             prop_assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
             prop_assert_eq!(selected_outpoints(&decoded), exp_spent);
             let fee = decoded.steps().head.balance().fee_required();
-            let payment = decoded.payment_total().unwrap().unwrap();
+            let payment = decoded.payment_total().unwrap();
             prop_assert_eq!(payment + fee, Some(exp_input_total));
             let tx = fixture.built_transaction(txids[0]);
             let bundle = tx.transparent_bundle().unwrap();
